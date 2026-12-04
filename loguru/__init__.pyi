@@ -282,6 +282,7 @@ class Logger:
         enqueue: bool = ...,
         context: Optional[Union[str, BaseContext]] = ...,
         catch: bool = ...,
+        archive_index: Optional[Union[str, PathLikeStr]] = ...,
         rotation: Optional[Union[str, int, time, timedelta, RotationFunction]] = ...,
         retention: Optional[Union[str, int, timedelta, RetentionFunction]] = ...,
         compression: Optional[Union[str, CompressionFunction]] = ...,
@@ -293,6 +294,7 @@ class Logger:
         **kwargs: Any
     ) -> int: ...
     def remove(self, handler_id: Optional[int] = ...) -> None: ...
+    def archive_inventory(self, handler_id: int) -> List[str]: ...
     def complete(self) -> AwaitableCompleter: ...
     @overload
     def catch(  # type: ignore[misc]

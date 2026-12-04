@@ -1,4 +1,5 @@
 import functools
+import itertools
 import json
 import multiprocessing
 import os
@@ -8,6 +9,8 @@ from threading import Thread
 
 from ._colorizer import Colorizer
 from ._locks_machinery import create_handler_lock
+
+_ARCHIVE_INVENTORY_MARKER = "__loguru_archive_inventory_request__"
 
 
 def prepare_colored_format(format_, ansi_level):
@@ -75,6 +78,10 @@ class Handler:
         self._confirmation_lock = None
         self._owner_process_pid = None
         self._thread = None
+
+        self._archive_inventory_requests = {}
+        self._archive_inventory_lock = threading.Lock()
+        self._archive_inventory_ids = itertools.count()
 
         if self._is_formatter_dynamic:
             if self._colorize:
@@ -231,6 +238,58 @@ class Handler:
             self._confirmation_event.wait()
             self._confirmation_event.clear()
 
+    def archive_inventory(self):
+        sink = self._sink
+        if getattr(sink, "_archive_registry", None) is None:
+            raise KeyError(self._id)
+
+        if not self._enqueue:
+            with self._protected_lock():
+                return sink.archive_inventory()
+
+        request_id = next(self._archive_inventory_ids)
+        event = threading.Event()
+        response = {}
+
+        with self._archive_inventory_lock:
+            self._archive_inventory_requests[request_id] = (event, response)
+
+        marker = (_ARCHIVE_INVENTORY_MARKER, request_id)
+
+        try:
+            # Serialize the marker insertion with log-record queue insertion.
+            with self._protected_lock():
+                if self._stopped:
+                    raise KeyError(self._id)
+                self._queue.put(marker)
+
+            event.wait()
+        finally:
+            with self._archive_inventory_lock:
+                self._archive_inventory_requests.pop(request_id, None)
+
+        if "error" in response:
+            raise response["error"]
+
+        return response.get("result")
+
+    def _handle_archive_inventory_request(self, request_id):
+        with self._archive_inventory_lock:
+            pending = self._archive_inventory_requests.get(request_id)
+
+        if pending is None:
+            return
+
+        event, response = pending
+
+        try:
+            with self._queue_lock:
+                response["result"] = self._sink.archive_inventory()
+        except Exception as exc:
+            response["error"] = exc
+        finally:
+            event.set()
+
     def tasks_to_complete(self):
         if self._enqueue and self._owner_process_pid != os.getpid():
             return []
@@ -306,6 +365,10 @@ class Handler:
             if message is None:
                 break
 
+            if isinstance(message, tuple) and message and message[0] == _ARCHIVE_INVENTORY_MARKER:
+                self._handle_archive_inventory_request(message[1])
+                continue
+
             if message is True:
                 self._confirmation_event.set()
                 continue
@@ -326,12 +389,15 @@ class Handler:
             state["_thread"] = None
             state["_owner_process"] = None
             state["_queue_lock"] = None
+        state["_archive_inventory_lock"] = None
+        state["_archive_inventory_requests"] = {}
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._lock = create_handler_lock()
         self._lock_acquired = threading.local()
+        self._archive_inventory_lock = threading.Lock()
         if self._enqueue:
             self._queue_lock = create_handler_lock()
         if self._is_formatter_dynamic:

@@ -5,10 +5,12 @@ import numbers
 import os
 import shutil
 import string
+import tempfile
 from functools import partial
 from stat import ST_DEV, ST_INO
 
 from . import _string_parsers as string_parsers
+from ._archive_index import ArchiveRegistry, validate_archive_options
 from ._ctime_functions import get_ctime, set_ctime
 from ._datetime import aware_now
 
@@ -162,6 +164,7 @@ class FileSink:
         rotation=None,
         retention=None,
         compression=None,
+        archive_index=None,
         delay=False,
         watch=False,
         mode="a",
@@ -174,8 +177,43 @@ class FileSink:
         self._kwargs = {**kwargs, "mode": mode, "buffering": buffering, "encoding": self.encoding}
         self._path = str(path)
 
+        self._archive_registry = None
+        managed_rotation_function = None
+
+        if archive_index is not None:
+            archive_path, index_path = validate_archive_options(
+                path=self._path,
+                index=archive_index,
+                rotation=rotation,
+                retention=retention,
+                compression=compression,
+                mode=mode,
+                watch=watch,
+            )
+
+            try:
+                managed_rotation_function = self._make_rotation_function(rotation)
+            except TypeError as exc:
+                raise ValueError("Cannot infer rotation for archive-indexed sink") from exc
+
+            self._archive_registry = ArchiveRegistry(
+                index_path=index_path,
+                managed_path=archive_path,
+                retention=retention,
+                compression=compression,
+            )
+            # Archive-index mode owns retention and compression itself.  The
+            # generic glob-based retention must never touch unrelated files.
+            self._archive_registry.initialize()
+            retention = None
+            compression = None
+
         self._glob_patterns = self._make_glob_patterns(self._path)
-        self._rotation_function = self._make_rotation_function(rotation)
+        self._rotation_function = (
+            managed_rotation_function
+            if self._archive_registry is not None
+            else self._make_rotation_function(rotation)
+        )
         self._retention_function = self._make_retention_function(retention)
         self._compression_function = self._make_compression_function(compression)
 
@@ -259,11 +297,27 @@ class FileSink:
             self._create_dirs(filepath)
             self._create_file(filepath)
 
+    def archive_inventory(self):
+        if self._archive_registry is None:
+            raise KeyError(self._path)
+        return self._archive_registry.inventory()
+
     def _terminate_file(self, *, is_rotating=False):
         old_path = self._file_path
 
         if self._file is not None:
             self._close_file()
+
+        if self._archive_registry is not None:
+            if is_rotating:
+                new_path = self._create_path()
+                self._create_dirs(new_path)
+
+                self._rotate_managed_archive(old_path)
+
+                self._create_file(new_path)
+                set_ctime(new_path, datetime.datetime.now().timestamp())
+            return
 
         if is_rotating:
             new_path = self._create_path()
@@ -292,6 +346,81 @@ class FileSink:
         if is_rotating:
             self._create_file(new_path)
             set_ctime(new_path, datetime.datetime.now().timestamp())
+
+    def _rotate_managed_archive(self, old_path):
+        archive_path = self._unique_rotation_path(old_path)
+        os.rename(old_path, archive_path)
+
+        final_path = archive_path
+        if self._archive_registry.compression == "gz":
+            final_path = self._compress_managed_gzip(archive_path)
+
+        # Register the exact final artifact before any old archive is removed.
+        self._archive_registry.register(final_path)
+
+        if final_path != archive_path:
+            os.remove(archive_path)
+
+        self._archive_registry.prune()
+        return final_path
+
+    @staticmethod
+    def _unique_rotation_path(source_path):
+        root, ext = os.path.splitext(source_path)
+        creation_time = get_ctime(source_path)
+        date = FileDateFormatter(datetime.datetime.fromtimestamp(creation_time))
+
+        candidate = "{}.{}{}".format(root, date, ext)
+        counter = 1
+
+        while os.path.lexists(candidate):
+            counter += 1
+            candidate = "{}.{}.{}{}".format(root, date, counter, ext)
+
+        return candidate
+
+    @staticmethod
+    def _unique_gzip_path(raw_archive_path):
+        desired_path = raw_archive_path + ".gz"
+        if not os.path.lexists(desired_path):
+            return desired_path
+
+        root, ext = os.path.splitext(desired_path)
+        counter = 1
+        while True:
+            candidate = "{}.{}{}".format(root, counter, ext)
+            if not os.path.lexists(candidate):
+                return candidate
+            counter += 1
+
+    def _compress_managed_gzip(self, raw_archive_path):
+        import gzip
+
+        final_path = self._unique_gzip_path(raw_archive_path)
+        directory = os.path.dirname(final_path) or "."
+        temporary_path = None
+
+        try:
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=".loguru-gzip-", suffix=".tmp", dir=directory
+            )
+            os.close(descriptor)
+
+            with open(raw_archive_path, "rb") as source, gzip.open(
+                temporary_path, "wb"
+            ) as compressed:
+                shutil.copyfileobj(source, compressed, length=1024 * 1024)
+
+            os.replace(temporary_path, final_path)
+            temporary_path = None
+            return final_path
+        except BaseException:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
+            raise
 
     @staticmethod
     def _make_glob_patterns(path):

@@ -248,6 +248,7 @@ class Logger:
         enqueue=_defaults.LOGURU_ENQUEUE,
         context=_defaults.LOGURU_CONTEXT,
         catch=_defaults.LOGURU_CATCH,
+        archive_index=None,
         **kwargs
     ):
         r"""Add a handler sending log messages to a sink adequately configured.
@@ -316,6 +317,14 @@ class Logger:
             program.
         compression : |str| or |callable|_, optional
             A compression or archive format to which log files should be converted at closure.
+        archive_index : |str| or |Path|, optional
+            Path to a private, durable index used to identify and retain only archives created by
+            this sink. When omitted or ``None``, Loguru keeps its historical glob-based retention
+            behavior. When enabled, the path and index must be distinct absolute paths, the log
+            path must not contain placeholders, ``mode`` must be ``"a"``, ``watch`` must be
+            ``False``, ``rotation`` must not be ``None``, ``retention`` must be a non-negative
+            integer (and not a ``bool``), and ``compression`` must be ``None`` or ``"gz"``.
+            Registered archives can be queried with :meth:`~Logger.archive_inventory`.
         delay : |bool|, optional
             Whether the file should be created as soon as the sink is configured, or delayed until
             first logged message. It defaults to ``False``.
@@ -792,7 +801,7 @@ class Logger:
             if colorize is None:
                 colorize = False
 
-            wrapped_sink = FileSink(path, **kwargs)
+            wrapped_sink = FileSink(path, archive_index=archive_index, **kwargs)
             kwargs = {}
             encoding = wrapped_sink.encoding
             terminator = "\n"
@@ -863,6 +872,11 @@ class Logger:
             exception_prefix = ""
         else:
             raise TypeError("Cannot log to objects of type '%s'" % type(sink).__name__)
+
+        if archive_index is not None and not isinstance(sink, (str, PathLike)):
+            raise TypeError(
+                "The 'archive_index' parameter is only supported when the sink is a file path"
+            )
 
         if kwargs:
             raise TypeError("add() got an unexpected keyword argument '%s'" % next(iter(kwargs)))
@@ -1058,6 +1072,46 @@ class Logger:
                 self._core.handlers = handlers
 
                 handler.stop()
+
+    def archive_inventory(self, handler_id):
+        """Return the valid archives registered for an archive-indexed handler.
+
+        Parameters
+        ----------
+        handler_id : int
+            The identifier returned by :meth:`add` for a file sink configured with
+            ``archive_index``.
+
+        Returns
+        -------
+        list of str
+            Absolute paths of the still-valid registered archives, ordered from the
+            oldest rotation to the newest.
+
+        Raises
+        ------
+        KeyError
+            If ``handler_id`` is unknown, has been removed, or its sink was not
+            configured with ``archive_index``.
+
+        Notes
+        -----
+        The query is serialized with sink writes.  When ``enqueue=True``, the query
+        is inserted into the handler queue at the same position as log records, so
+        the returned snapshot reflects all rotations preceding the query and is
+        unaffected by logs enqueued afterwards.
+        """
+        with self._core.lock:
+            handler = self._core.handlers.get(handler_id)
+
+        if handler is None:
+            raise KeyError(handler_id)
+
+        sink = handler._sink
+        if getattr(sink, "_archive_registry", None) is None:
+            raise KeyError(handler_id)
+
+        return handler.archive_inventory()
 
     def complete(self):
         """Wait for the end of enqueued messages and asynchronous tasks scheduled by handlers.

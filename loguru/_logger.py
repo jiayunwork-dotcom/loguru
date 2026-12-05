@@ -101,6 +101,7 @@ from ._better_exceptions import ExceptionFormatter
 from ._colorizer import Colorizer
 from ._contextvars import ContextVar
 from ._datetime import aware_now
+from ._disclosure import DisclosurePermit, ExtraDisclosure
 from ._error_interceptor import ErrorInterceptor
 from ._file_sink import FileSink
 from ._get_frame import get_frame
@@ -227,9 +228,33 @@ class Logger:
     You should not instantiate a |Logger| by yourself, use ``from loguru import logger`` instead.
     """
 
-    def __init__(self, core, exception, depth, record, lazy, colors, raw, capture, patchers, extra):
+    def __init__(
+        self,
+        core,
+        exception,
+        depth,
+        record,
+        lazy,
+        colors,
+        raw,
+        capture,
+        patchers,
+        extra,
+        disclosure_permit=None
+    ):
         self._core = core
-        self._options = (exception, depth, record, lazy, colors, raw, capture, patchers, extra)
+        self._options = (
+            exception,
+            depth,
+            record,
+            lazy,
+            colors,
+            raw,
+            capture,
+            patchers,
+            extra,
+            disclosure_permit,
+        )
 
     def __repr__(self):
         return "<loguru.logger handlers=%r>" % list(self._core.handlers.values())
@@ -249,6 +274,7 @@ class Logger:
         context=_defaults.LOGURU_CONTEXT,
         catch=_defaults.LOGURU_CATCH,
         archive_index=None,
+        disclosure=None,
         **kwargs
     ):
         r"""Add a handler sending log messages to a sink adequately configured.
@@ -290,6 +316,15 @@ class Logger:
             Whether errors occurring while sink handles logs messages should be automatically
             caught. If ``True``, an exception message is displayed on |sys.stderr| but the exception
             is not propagated to the caller, preventing your app to crash.
+        disclosure : ``ExtraDisclosure`` or ``None``, optional
+            A scope designating the sensitive top-level keys of ``record["extra"]`` that this
+            handler should normally not see. The handler then receives each record stripped of
+            those keys, unless the logging call carries an unspent permit of the same scope
+            (see ``logger.opt(disclosure_permit=...)``), in which case the permit is consumed
+            and the record is delivered with the sensitive keys kept. This is restricted to
+            synchronous function sinks and |Handler| instances, requires ``catch=True``, and
+            is compatible with ``enqueue=True``. If ``None`` (the default), the handler
+            receives the full record as usual.
         **kwargs
             Additional parameters that are only valid to configure a coroutine or file sink (see
             below).
@@ -784,10 +819,39 @@ class Logger:
         ...
         >>> stream_object = RandomStream(seed=12345, threshold=0.25)
         >>> logger.add(stream_object, level="INFO")
+
+        >>> scope = loguru.ExtraDisclosure(["password"])
+        >>> logger.add(send_to_remote, disclosure=scope)
+        >>> logger.bind(password="hunter2").info("Redacted from the remote sink")
+        >>> permit = scope.permit()  # A one-time approval, shared by the scope's sinks
+        >>> logger.opt(disclosure_permit=permit).bind(password="hunter2").info("Disclosed")
         """
         with self._core.lock:
             handler_id = self._core.handlers_count
             self._core.handlers_count += 1
+
+        if disclosure is not None:
+            if not isinstance(disclosure, ExtraDisclosure):
+                raise ValueError(
+                    "Invalid 'disclosure', it should be an 'ExtraDisclosure' scope or None, "
+                    "not: '%s'" % type(disclosure).__name__
+                )
+            is_function_sink = (
+                callable(sink)
+                and not hasattr(sink, "write")  # Such sinks are dispatched as stream sinks
+                and not iscoroutinefunction(sink)
+                and not iscoroutinefunction(getattr(sink, "__call__", None))  # noqa: B004
+            )
+            if not (isinstance(sink, logging.Handler) or is_function_sink):
+                raise ValueError(
+                    "The 'disclosure' option only supports synchronous function sinks "
+                    "and 'logging.Handler' instances, not: '%s'" % type(sink).__name__
+                )
+            if not catch:
+                raise ValueError(
+                    "The 'disclosure' option requires 'catch=True' so that errors are "
+                    "handled without leaking the sensitive keys"
+                )
 
         error_interceptor = ErrorInterceptor(catch, handler_id)
 
@@ -1014,6 +1078,7 @@ class Logger:
                 error_interceptor=error_interceptor,
                 exception_formatter=exception_formatter,
                 levels_ansi_codes=self._core.levels_ansi_codes,
+                disclosure=disclosure,
             )
 
             handlers = self._core.handlers.copy()
@@ -1346,7 +1411,8 @@ class Logger:
         raw=False,
         capture=True,
         depth=0,
-        ansi=False
+        ansi=False,
+        disclosure_permit=None
     ):
         r"""Parametrize a logging call to slightly change generated log message.
 
@@ -1382,6 +1448,12 @@ class Logger:
         ansi : |bool|, optional
             Deprecated since version 0.4.1: the ``ansi`` parameter will be removed in Loguru 1.0.0,
             it is replaced by ``colors`` which is a more appropriate name.
+        disclosure_permit : ``DisclosurePermit`` or ``None``, optional
+            A one-time permit created with ``ExtraDisclosure.permit()``. If at least one handler
+            wired to the same scope passes its level and filter checks for this log, the permit
+            is consumed and the handlers of the scope receive the record with its sensitive
+            ``extra`` keys kept. Otherwise (no permit, permit of another scope, or permit
+            already spent by a previous log), they receive the record stripped of those keys.
 
         Returns
         -------
@@ -1424,6 +1496,11 @@ class Logger:
         ...
         >>> func()
         [18:11:54] DEBUG in 'func' - Get parent context
+
+        >>> scope = loguru.ExtraDisclosure(["token"])
+        >>> logger.add(send_to_remote, disclosure=scope)
+        >>> permit = scope.permit()
+        >>> logger.opt(disclosure_permit=permit).bind(token="s3cr3t").info("One disclosed log")
         """
         if ansi:
             colors = True
@@ -1433,8 +1510,17 @@ class Logger:
                 stacklevel=2,
             )
 
-        args = self._options[-2:]
-        return Logger(self._core, exception, depth, record, lazy, colors, raw, capture, *args)
+        if disclosure_permit is not None and not isinstance(disclosure_permit, DisclosurePermit):
+            raise ValueError(
+                "Invalid 'disclosure_permit', it should be a permit created by "
+                "'ExtraDisclosure.permit()', not: '%s'" % type(disclosure_permit).__name__
+            )
+
+        args = self._options[-3:-1]
+        return Logger(
+            self._core, exception, depth, record, lazy, colors, raw, capture, *args,
+            disclosure_permit
+        )
 
     def bind(__self, **kwargs):  # noqa: N805
         """Bind attributes to the ``extra`` dict of each logged message record.
@@ -1469,8 +1555,8 @@ class Logger:
         >>> instance_2.call("Second instance")
         127.0.0.1 - Second instance
         """
-        *options, extra = __self._options
-        return Logger(__self._core, *options, {**extra, **kwargs})
+        *options, extra, disclosure_permit = __self._options
+        return Logger(__self._core, *options, {**extra, **kwargs}, disclosure_permit)
 
     @contextlib.contextmanager
     def contextualize(__self, **kwargs):  # noqa: N805
@@ -1563,8 +1649,8 @@ class Logger:
         ...     level, message = record["level"], record["message"]
         ...     logger.patch(lambda r: r.update(record)).log(level, message)
         """
-        *options, patchers, extra = self._options
-        return Logger(self._core, *options, patchers + [patcher], extra)
+        *options, patchers, extra, disclosure_permit = self._options
+        return Logger(self._core, *options, patchers + [patcher], extra, disclosure_permit)
 
     def level(self, name, no=None, color=None, icon=None):
         """Add, update or retrieve a logging level.
@@ -1984,7 +2070,18 @@ class Logger:
         if level_no < core.min_level:
             return
 
-        (exception, depth, record, lazy, colors, raw, capture, patchers, extra) = options
+        (
+            exception,
+            depth,
+            record,
+            lazy,
+            colors,
+            raw,
+            capture,
+            patchers,
+            extra,
+            disclosure_permit,
+        ) = options
 
         frame = get_frame(depth + 2)
 
@@ -2082,8 +2179,55 @@ class Logger:
         for patcher in patchers:
             patcher(log_record)
 
-        for handler in core.handlers.values():
-            handler.emit(log_record, level_id, from_decorator, raw, colored_message)
+        handlers = list(core.handlers.values())
+
+        disclosed_scopes = {}
+        for handler in handlers:
+            scope = handler._disclosure
+            if scope is not None:
+                disclosed_scopes.setdefault(scope, []).append(handler)
+
+        if not disclosed_scopes:
+            for handler in handlers:
+                handler.emit(log_record, level_id, from_decorator, raw, colored_message)
+            return
+
+        # For each disclosure scope, decide whether this record keeps its sensitive keys.
+        # The decision is made now, before any formatting or sink callback could see the
+        # sensitive keys, and it is never rolled back, even if a sink later fails. Filters
+        # only ever see the stripped record. The permit is consumed only if at least one
+        # handler of the scope passes the level and filter checks, and at most one record
+        # can consume it, even concurrently. No lock is held while user callbacks (filters,
+        # format functions, sinks) run, so a blocking callback does not prevent other
+        # records from making their own disclosure decision.
+        decided_records = {}
+        for scope, scope_handlers in disclosed_scopes.items():
+            stripped_record = scope._strip(log_record)
+            passing = []
+            for handler in scope_handlers:
+                if handler.should_emit(stripped_record):
+                    passing.append(handler)
+            if (
+                passing
+                and disclosure_permit is not None
+                and disclosure_permit._try_consume(scope)
+            ):
+                decided_record = log_record
+            else:
+                decided_record = stripped_record
+            for handler in passing:
+                decided_records[handler._id] = decided_record
+
+        for handler in handlers:
+            if handler._disclosure is None:
+                handler.emit(log_record, level_id, from_decorator, raw, colored_message)
+            else:
+                decided_record = decided_records.get(handler._id)
+                if decided_record is not None:
+                    handler.emit(
+                        decided_record, level_id, from_decorator, raw, colored_message,
+                        prefiltered=True
+                    )
 
     def trace(__self, __message, *args, **kwargs):  # noqa: N805
         r"""Log ``message.format(*args, **kwargs)`` with severity ``'TRACE'``."""

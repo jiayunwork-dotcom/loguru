@@ -7,12 +7,14 @@ import atexit as _atexit
 import sys as _sys
 
 from . import _defaults
+from ._disclosure import DisclosurePermit as DisclosurePermit
+from ._disclosure import ExtraDisclosure as ExtraDisclosure
 from ._logger import Core as _Core
 from ._logger import Logger as _Logger
 
 __version__ = "0.7.2"
 
-__all__ = ["logger"]
+__all__ = ["logger", "ExtraDisclosure", "DisclosurePermit"]
 
 logger = _Logger(
     core=_Core(),

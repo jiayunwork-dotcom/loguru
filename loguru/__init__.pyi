@@ -201,6 +201,18 @@ class Record(TypedDict):
 class Message(str):
     record: Record
 
+class DisclosurePermit:
+    @property
+    def scope(self) -> ExtraDisclosure: ...
+    @property
+    def spent(self) -> bool: ...
+
+class ExtraDisclosure:
+    def __init__(self, keys: Union[List[str], Tuple[str, ...]]) -> None: ...
+    @property
+    def keys(self) -> Tuple[str, ...]: ...
+    def permit(self) -> DisclosurePermit: ...
+
 class Writable(Protocol):
     def write(self, message: Message) -> None: ...
 
@@ -224,6 +236,7 @@ class _HandlerConfig(TypedDict, total=False):
     diagnose: bool
     enqueue: bool
     catch: bool
+    disclosure: Optional[ExtraDisclosure]
 
 class LevelConfig(TypedDict, total=False):
     name: str
@@ -248,7 +261,8 @@ class Logger:
         diagnose: bool = ...,
         enqueue: bool = ...,
         context: Optional[Union[str, BaseContext]] = ...,
-        catch: bool = ...
+        catch: bool = ...,
+        disclosure: Optional[ExtraDisclosure] = ...
     ) -> int: ...
     @overload
     def add(
@@ -320,7 +334,8 @@ class Logger:
         raw: bool = ...,
         capture: bool = ...,
         depth: int = ...,
-        ansi: bool = ...
+        ansi: bool = ...,
+        disclosure_permit: Optional[DisclosurePermit] = ...
     ) -> Logger: ...
     def bind(__self, **kwargs: Any) -> Logger: ...  # noqa: N805
     def contextualize(__self, **kwargs: Any) -> Contextualizer: ...  # noqa: N805

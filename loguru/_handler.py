@@ -48,7 +48,8 @@ class Handler:
         error_interceptor,
         exception_formatter,
         id_,
-        levels_ansi_codes
+        levels_ansi_codes,
+        disclosure=None
     ):
         self._name = name
         self._sink = sink
@@ -64,6 +65,7 @@ class Handler:
         self._exception_formatter = exception_formatter
         self._id = id_
         self._levels_ansi_codes = levels_ansi_codes  # Warning, reference shared among handlers
+        self._disclosure = disclosure
 
         self._decolorized_format = None
         self._precolorized_formats = {}
@@ -131,17 +133,58 @@ class Handler:
         finally:
             self._lock_acquired.acquired = False
 
-    def emit(self, record, level_id, from_decorator, is_raw, colored_message):
+    def should_emit(self, record):
+        """Evaluate the level and filter checks for a disclosure record.
+
+        This is used instead of "emit()" for handlers wired to a disclosure scope, so that
+        the decision to keep or strip the sensitive keys can be coordinated between all the
+        handlers of the scope before any of them formats or writes the record. The filter
+        receives a private copy of the record (already stripped of the sensitive keys), so
+        it can neither see them nor mutate the record used elsewhere. Errors are handled
+        exactly like in "emit()".
+        """
         try:
             if self._levelno > record["level"].no:
-                return
+                return False
 
             if self._filter is not None:
-                if not self._filter(record):
+                filter_record = dict(record)
+                filter_record["extra"] = dict(record["extra"])
+                if not self._filter(filter_record):
+                    return False
+
+            return True
+        except Exception:
+            if not self._error_interceptor.should_catch():
+                raise
+            self._error_interceptor.print(self._diagnostic_record(record))
+            return False
+
+    def _diagnostic_record(self, record):
+        """Return the record to display in error diagnostics, without sensitive keys."""
+        if record is None or self._disclosure is None:
+            return record
+        return self._disclosure._strip(record)
+
+    def emit(self, record, level_id, from_decorator, is_raw, colored_message, prefiltered=False):
+        try:
+            if not prefiltered:
+                if self._levelno > record["level"].no:
                     return
 
+                if self._filter is not None:
+                    if not self._filter(record):
+                        return
+
             if self._is_formatter_dynamic:
-                dynamic_format = self._formatter(record)
+                if self._disclosure is None:
+                    dynamic_format = self._formatter(record)
+                else:
+                    # The dynamic format function must not be able to mutate the record
+                    # shared with the other handlers, it gets a private copy instead.
+                    format_record = dict(record)
+                    format_record["extra"] = dict(record["extra"])
+                    dynamic_format = self._formatter(format_record)
 
             formatter_record = record.copy()
 
@@ -214,7 +257,7 @@ class Handler:
         except Exception:
             if not self._error_interceptor.should_catch():
                 raise
-            self._error_interceptor.print(record)
+            self._error_interceptor.print(self._diagnostic_record(record))
 
     def stop(self):
         with self._protected_lock():
@@ -377,7 +420,7 @@ class Handler:
                 try:
                     self._sink.write(message)
                 except Exception:
-                    self._error_interceptor.print(message.record)
+                    self._error_interceptor.print(self._diagnostic_record(message.record))
 
     def __getstate__(self):
         state = self.__dict__.copy()

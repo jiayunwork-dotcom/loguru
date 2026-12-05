@@ -5,3 +5,9 @@
 
 .. autoclass:: loguru._logger.Logger()
    :members:
+
+.. autoclass:: loguru.ExtraDisclosure()
+   :members:
+
+.. autoclass:: loguru.DisclosurePermit()
+   :members:

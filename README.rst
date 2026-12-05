@@ -232,6 +232,56 @@ exclusively owning the fixed path; it defaults to ``False`` and the regular
 file sink behavior is unchanged.
 
 
+Atomically replacing the audit receiver and default fields
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+While a service is running, you may need to replace its audit receivers and the
+default ``extra`` fields shared by every record. The regular
+``logger.configure(handlers=[...], extra={...})`` call removes the previous
+handlers first and then adds the new ones one by one: if a later new sink (for
+example a second log file that cannot be opened) fails, the old receivers are
+already gone and the first new receiver may already be logging.
+
+Pass ``atomic=True`` to prepare the complete replacement before publishing it::
+
+    new_ids = logger.configure(
+        handlers=[
+            {"sink": "audit-v2.log", "format": "{time} {extra[service]} {message}", "enqueue": True},
+            {"sink": siem_forward, "format": "{extra[service]} {message}"},
+        ],
+        extra={"service": "billing-audit", "generation": "v2"},
+        atomic=True,
+    )
+    # new_ids are the new handler identifiers, in configuration order.
+
+With ``atomic=True`` (single-process use only):
+
+- every new handler is fully built first: fixed file paths are opened
+  immediately in append mode (a blocking custom ``opener`` therefore blocks the
+  switch thread, not the logging calls aimed at the old receivers), and
+  ``enqueue=True`` writer threads are started;
+- the old handlers and the old default ``extra`` keep serving logs until the
+  single swap, and each log call uses one consistent generation (either the
+  whole old group with the old extra or the whole new group with the new extra),
+  so there is no loss, duplication or split delivery;
+- if any preparation step raises, the new configuration is discarded, the files
+  and queues opened/started for it are closed, and the old handler ids and
+  default extra remain valid;
+- parameter mismatches raise ``ValueError`` (``atomic`` must be a boolean;
+  ``handlers`` a non-empty list; ``extra`` a dict; ``levels``/``patcher``/
+  ``activation`` omitted or ``None``; sinks restricted to synchronous callables
+  or fixed file paths in append mode without ``delay``; ``audit_holds`` disabled),
+  while the other exceptions raised while building a handler are the same as
+  those of |add|;
+- after a successful switch the previous ids no longer work with |remove|
+  (``logger.remove(old_id)`` raises ``ValueError``), and |complete| also drains
+  messages already queued into the retired old handler queues.
+
+A runnable end-to-end example (including a failed rollback attempt and an
+audit hold surviving the switch) is provided at
+``examples/audit_receiver_switch.py``.
+
+
 Modern string formatting using braces style
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

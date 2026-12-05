@@ -288,10 +288,27 @@
       levels=[{"name": "FOO", "no": 11}],
       extra={"bar": "baz"},
       activation=[("module", False)],
+      atomic=False,
     )
     reveal_type(ids)
   out: |
-    main:9: note: Revealed type is "builtins.list[builtins.int]"
+    main:10: note: Revealed type is "builtins.list[builtins.int]"
+
+- case: configure_atomic
+  main: |
+    from loguru import logger
+    from pathlib import Path
+    ids = logger.configure(
+      handlers=[
+        {"sink": Path("audit.log"), "format": "{message}", "enqueue": True},
+        {"sink": lambda message: None},
+      ],
+      extra={"service": "audit"},
+      atomic=True,
+    )
+    reveal_type(ids)
+  out: |
+    main:11: note: Revealed type is "builtins.list[builtins.int]"
 
 - case: parse
   main: |

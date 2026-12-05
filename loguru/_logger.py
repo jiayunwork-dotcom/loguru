@@ -187,6 +187,12 @@ class Core:
         self.handlers_count = 0
         self.handlers = {}
 
+        # Handlers detached by a successful atomic configure() swap. They are
+        # no longer reachable through "handlers" (so their ids are invalid for
+        # remove()) but their write queues and files stay alive until
+        # complete() drains them and remove() (or process exit) stops them.
+        self.retired_handlers = []
+
         self.extra = {}
         self.patcher = None
 
@@ -796,10 +802,58 @@ class Logger:
                     "not for objects of type '%s'" % type(sink).__name__
                 )
 
+        handler_id = self._reserve_handler_id()
+        handler = self._build_handler(
+            handler_id,
+            sink,
+            level=level,
+            format=format,
+            filter=filter,
+            colorize=colorize,
+            serialize=serialize,
+            backtrace=backtrace,
+            diagnose=diagnose,
+            enqueue=enqueue,
+            context=context,
+            catch=catch,
+            audit_holds=audit_holds,
+            **kwargs,
+        )
+        self._register_handler(handler, handler_id, handler.levelno)
+
+        return handler_id
+
+    def _reserve_handler_id(self):
         with self._core.lock:
             handler_id = self._core.handlers_count
             self._core.handlers_count += 1
+        return handler_id
 
+    def _build_handler(
+        self,
+        handler_id,
+        sink,
+        *,
+        level=_defaults.LOGURU_LEVEL,
+        format=_defaults.LOGURU_FORMAT,
+        filter=_defaults.LOGURU_FILTER,
+        colorize=_defaults.LOGURU_COLORIZE,
+        serialize=_defaults.LOGURU_SERIALIZE,
+        backtrace=_defaults.LOGURU_BACKTRACE,
+        diagnose=_defaults.LOGURU_DIAGNOSE,
+        enqueue=_defaults.LOGURU_ENQUEUE,
+        context=_defaults.LOGURU_CONTEXT,
+        catch=_defaults.LOGURU_CATCH,
+        audit_holds=False,
+        **kwargs
+    ):
+        """Build and validate a :class:`~loguru._handler.Handler` without publishing it.
+
+        This contains the exact construction and validation logic used by
+        :meth:`add`; the atomic :meth:`configure` mode calls it for every new
+        handler before swapping the live configuration, so every exception that
+        ``add()`` would raise is raised here unchanged.
+        """
         error_interceptor = ErrorInterceptor(catch, handler_id)
 
         if colorize is None and serialize:
@@ -1030,20 +1084,32 @@ class Logger:
                     levels_ansi_codes=self._core.levels_ansi_codes,
                     audit_controller=audit_controller,
                 )
-
-                handlers = self._core.handlers.copy()
-                handlers[handler_id] = handler
-
-                self._core.min_level = min(self._core.min_level, levelno)
-                self._core.handlers = handlers
             except BaseException:
                 # Release the exclusive lock and store resources if the handler
-                # could not be registered, otherwise the fd would leak.
+                # could not be created, otherwise the fd would leak.
                 if audit_controller is not None:
                     audit_controller.close()
                 raise
 
-        return handler_id
+        return handler
+
+    def _register_handler(self, handler, handler_id, levelno):
+        with self._core.lock:
+            handlers = self._core.handlers.copy()
+            handlers[handler_id] = handler
+
+            self._core.min_level = min(self._core.min_level, levelno)
+            self._core.handlers = handlers
+
+    @staticmethod
+    def _stop_handler(handler):
+        """Stop a handler and release its audit controller, if any."""
+        try:
+            handler.stop()
+        finally:
+            audit_controller = getattr(handler, "_audit_controller", None)
+            if audit_controller is not None:
+                audit_controller.close()
 
     def remove(self, handler_id=None):
         """Remove a previously added handler and stop sending logs to its sink.
@@ -1074,30 +1140,36 @@ class Logger:
             )
 
         with self._core.lock:
+            remove_all = handler_id is None
             handlers = self._core.handlers.copy()
+            retired_handlers = list(getattr(self._core, "retired_handlers", ()))
 
             if handler_id is not None and handler_id not in handlers:
                 raise ValueError("There is no existing handler with id %d" % handler_id) from None
 
-            if handler_id is None:
+            if remove_all:
                 handler_ids = list(handlers.keys())
             else:
                 handler_ids = [handler_id]
 
-            for handler_id in handler_ids:
-                handler = handlers.pop(handler_id)
+            for current_id in handler_ids:
+                handler = handlers.pop(current_id)
 
                 # This needs to be done first in case "stop()" raises an exception
                 levelnos = (h.levelno for h in handlers.values())
                 self._core.min_level = min(levelnos, default=float("inf"))
                 self._core.handlers = handlers
 
-                try:
-                    handler.stop()
-                finally:
-                    audit_controller = getattr(handler, "_audit_controller", None)
-                    if audit_controller is not None:
-                        audit_controller.close()
+                self._stop_handler(handler)
+
+            if remove_all and retired_handlers:
+                # Handlers detached by a successful atomic configure() swap are
+                # no longer active (their ids are rejected above), but they may
+                # still own files and enqueue threads. Removing every handler
+                # stops those retired receivers as well.
+                self._core.retired_handlers = []
+                for handler in retired_handlers:
+                    self._stop_handler(handler)
 
     def _get_audit_handler(self, handler_id):
         with self._core.lock:
@@ -1286,7 +1358,11 @@ class Logger:
 
         with self._core.lock:
             handlers = self._core.handlers.copy()
-            for handler in handlers.values():
+            # Include handlers retired by an atomic configure() swap: messages
+            # that already returned into their queues must still be delivered.
+            retired_handlers = list(getattr(self._core, "retired_handlers", ()))
+            all_handlers = list(handlers.values()) + retired_handlers
+            for handler in all_handlers:
                 handler.complete_queue()
                 tasks.extend(handler.tasks_to_complete())
 
@@ -1836,7 +1912,16 @@ class Logger:
         """
         self._change_activation(name, True)
 
-    def configure(self, *, handlers=None, levels=None, extra=None, patcher=None, activation=None):
+    def configure(
+        self,
+        *,
+        handlers=None,
+        levels=None,
+        extra=None,
+        patcher=None,
+        activation=None,
+        atomic=False,
+    ):
         """Configure the core logger.
 
         It should be noted that ``extra`` values set using this function are available across all
@@ -1870,11 +1955,31 @@ class Logger:
             and |disable| are made accordingly to the list order. This will not modify previously
             activated loggers, so if you need a fresh start prepend your list with ``("", False)``
             or ``("", True)``.
+        atomic : |bool|, optional
+            When ``False`` (the default, or when omitted), the configuration is applied with the
+            historical behavior: all previous handlers are removed first and the new ones are added
+            one after the other. When ``True``, the replacement is performed atomically within the
+            current process: every new handler is fully prepared (file sinks are opened immediately
+            in append mode and ``enqueue=True`` writer threads are started) while the previous
+            handlers and default ``extra`` keep serving logs, and only then the whole handler group
+            and ``extra`` are swapped in a single step. On any preparation error the new
+            configuration is discarded and every resource it opened or started is released, while
+            the previous configuration remains fully active. This mode only accepts a non-empty
+            ``list`` of handler parameter dicts, a ``dict`` for ``extra`` and leaves ``levels``,
+            ``patcher`` and ``activation`` omitted or ``None``; handlers may only use synchronous
+            callable sinks or fixed file paths (opened in append mode without ``delay``),
+            ``audit_holds`` must be disabled and ``enqueue`` is allowed. Any violation raises
+            ``ValueError``; other errors raised while building a handler are the same as those
+            raised by |add|. On success the identifiers of the new handlers are returned in
+            configuration order; the previous identifiers are no longer valid for |remove|. Logs
+            already queued into retired handler queues are still delivered by |complete|.
 
         Returns
         -------
         :class:`list` of :class:`int`
-            A list containing the identifiers of added sinks (if any).
+            A list containing the identifiers of added sinks (if any). For ``atomic=True``, these
+            identifiers correspond to the newly published handler group in the order of
+            ``handlers``.
 
         Examples
         --------
@@ -1899,6 +2004,21 @@ class Logger:
         >>> logger.bind(context="bar").info("Suppress global context")
         >>> # => "bar - Suppress global context"
         """
+        if not isinstance(atomic, bool):
+            raise ValueError(
+                "The 'atomic' parameter of configure() must be a boolean, "
+                "not: '%s'" % type(atomic).__name__
+            )
+
+        if atomic:
+            return self._configure_atomic(
+                handlers=handlers,
+                extra=extra,
+                levels=levels,
+                patcher=patcher,
+                activation=activation,
+            )
+
         if handlers is not None:
             self.remove()
         else:
@@ -1925,6 +2045,145 @@ class Logger:
                     self.disable(name)
 
         return [self.add(**params) for params in handlers]
+
+    def _configure_atomic(self, *, handlers, extra, levels, patcher, activation):
+        """Prepare a full replacement configuration and publish it in one swap."""
+        if levels is not None or patcher is not None or activation is not None:
+            raise ValueError(
+                "configure(atomic=True) only replaces 'handlers' and 'extra'; "
+                "'levels', 'patcher' and 'activation' must be omitted or None"
+            )
+
+        if not isinstance(handlers, list) or len(handlers) == 0:
+            raise ValueError(
+                "configure(atomic=True) requires 'handlers' to be a non-empty "
+                "list of handler parameter dicts, got: %r" % (handlers,)
+            )
+
+        if not isinstance(extra, dict):
+            raise ValueError(
+                "configure(atomic=True) requires 'extra' to be a dict, got: %r" % (extra,)
+            )
+
+        for index, params in enumerate(handlers):
+            self._validate_atomic_handler_params(index, params)
+
+        # Build every new handler before touching the live configuration. The
+        # previous generation keeps serving logs while this runs, which is why
+        # a blocking file "opener" cannot stall writes to the old receivers.
+        prepared = []
+        try:
+            for params in handlers:
+                handler_id = self._reserve_handler_id()
+                handler = self._build_handler(handler_id, **params)
+                prepared.append((handler_id, handler))
+        except BaseException:
+            # Discard the incomplete new configuration: close the files and
+            # stop the queues already started for it. The old handlers and the
+            # old default extra are untouched and remain fully operational.
+            for _, handler in reversed(prepared):
+                self._stop_handler(handler)
+            raise
+
+        new_handlers = {}
+        new_min_level = float("inf")
+        for handler_id, handler in prepared:
+            new_handlers[handler_id] = handler
+            if handler.levelno < new_min_level:
+                new_min_level = handler.levelno
+
+        # Copy the user dict outside the lock so the publish section below only
+        # performs trivial reference assignments.
+        new_extra = dict(extra)
+
+        # Single publish point: the snapshot taken by _log() under the same lock
+        # sees either the old generation or the new one, never a mixture.
+        with self._core.lock:
+            retired_handlers = getattr(self._core, "retired_handlers", None)
+            if retired_handlers is None:  # Defensive: Core initializes it.
+                retired_handlers = []
+                self._core.retired_handlers = retired_handlers
+            retired_handlers.extend(self._core.handlers.values())
+
+            self._core.handlers = new_handlers
+            # Assign a fresh dict instead of mutating the previous one so an
+            # in-flight log record keeps the exact default extra it snapshotted.
+            self._core.extra = new_extra
+            self._core.min_level = new_min_level
+
+        return [handler_id for handler_id, _ in prepared]
+
+    @staticmethod
+    def _validate_atomic_handler_params(index, params):
+        """Validate the restricted sink shape accepted by atomic configure."""
+        if not isinstance(params, dict):
+            raise ValueError(
+                "configure(atomic=True) expects each handler to be a dict of "
+                "add() parameters, but handler #%d is: %r" % (index, params)
+            )
+
+        if params.get("audit_holds", False):
+            raise ValueError(
+                "configure(atomic=True) does not support 'audit_holds=True' "
+                "for handler #%d; audit-enabled sinks must stay outside the "
+                "atomic swap" % index
+            )
+
+        if "sink" not in params:
+            # Let add() raise its usual TypeError for the missing sink argument.
+            return
+
+        sink = params["sink"]
+
+        if isinstance(sink, (str, PathLike)):
+            mode = params.get("mode", "a")
+            if mode != "a":
+                raise ValueError(
+                    "configure(atomic=True) requires file sinks to use the "
+                    "default append mode 'a', but handler #%d got mode=%r" % (index, mode)
+                )
+            if params.get("delay", False):
+                raise ValueError(
+                    "configure(atomic=True) opens file sinks immediately, so "
+                    "'delay=True' is not allowed for handler #%d" % index
+                )
+            return
+
+        # The following checks mirror the sink dispatch performed by add():
+        # streams with a write() method, standard logging handlers and
+        # coroutine sinks are accepted by add() but excluded from atomic mode.
+        if hasattr(sink, "write") and callable(getattr(sink, "write", None)):
+            raise ValueError(
+                "configure(atomic=True) only supports synchronous callable sinks "
+                "or fixed file paths; file-like sink for handler #%d is not "
+                "supported: %r" % (index, type(sink).__name__)
+            )
+
+        if isinstance(sink, logging.Handler):
+            raise ValueError(
+                "configure(atomic=True) only supports synchronous callable sinks "
+                "or fixed file paths; logging.Handler sink for handler #%d is "
+                "not supported" % index
+            )
+
+        if iscoroutinefunction(sink) or iscoroutinefunction(
+            getattr(sink, "__call__", None)  # noqa: B004
+        ):
+            raise ValueError(
+                "configure(atomic=True) only supports synchronous callable sinks "
+                "or fixed file paths; coroutine sink for handler #%d is not "
+                "supported" % index
+            )
+
+        if callable(sink):
+            # Plain synchronous function (or callable object) -> CallableSink.
+            return
+
+        raise ValueError(
+            "configure(atomic=True) only supports synchronous callable sinks "
+            "or fixed file paths; handler #%d got an unsupported sink of type "
+            "'%s'" % (index, type(sink).__name__)
+        )
 
     def _change_activation(self, name, status):
         if not (name is None or isinstance(name, str)):
@@ -2079,7 +2338,18 @@ class Logger:
     def _log(self, level, from_decorator, options, message, args, kwargs):
         core = self._core
 
-        if not core.handlers:
+        # Capture one consistent generation of the configuration under the core
+        # lock: the default extra dict and the whole group of handlers must come
+        # from the same configure() state, even while an atomic swap is in
+        # progress. Handler dicts are always replaced by a fresh copy on
+        # add/remove/configure, so iterating the captured group below stays safe
+        # if another thread publishes a new generation.
+        with core.lock:
+            active_handlers = core.handlers
+            core_extra = core.extra
+            active_min_level = core.min_level
+
+        if not active_handlers:
             return
 
         try:
@@ -2100,7 +2370,7 @@ class Logger:
             level_id, level_name, level_no, level_icon = cache
             core.levels_lookup[level] = cache
 
-        if level_no < core.min_level:
+        if level_no < active_min_level:
             return
 
         (exception, depth, record, lazy, colors, raw, capture, patchers, extra) = options
@@ -2155,7 +2425,7 @@ class Logger:
         log_record = {
             "elapsed": elapsed,
             "exception": exception,
-            "extra": {**core.extra, **context.get(), **extra},
+            "extra": {**core_extra, **context.get(), **extra},
             "file": RecordFile(file_name, file_path),
             "function": code.co_name,
             "level": RecordLevel(level_name, level_no, level_icon),
@@ -2201,7 +2471,7 @@ class Logger:
         for patcher in patchers:
             patcher(log_record)
 
-        for handler in core.handlers.values():
+        for handler in active_handlers.values():
             handler.emit(log_record, level_id, from_decorator, raw, colored_message)
 
     def trace(__self, __message, *args, **kwargs):  # noqa: N805

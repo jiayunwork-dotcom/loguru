@@ -2,6 +2,7 @@ Unreleased
 ==========
 
 - Add ``audit_holds=True`` option to the file sink together with ``logger.audit_hold()``, ``logger.audit_read()`` and ``logger.audit_release()``. Holds preserve the exact raw bytes of the active file at an ordered write point (also through the ``enqueue`` queue), surviving later writes, rotation, ``gz`` compression, retention cleanup, handler removal and process restart. Audit mode enforces a single process per fixed path and restricts the sink configuration to append mode, ``watch=False``, ``compression=None`` or ``"gz"`` and ``retention=None`` or a non-negative integer.
+- Add ``atomic=True`` mode to ``logger.configure()`` for runtime replacement of the whole handler group and default ``extra``. All new handlers are prepared (fixed file sinks opened immediately in append mode, ``enqueue`` writer threads started) while the previous receivers keep serving logs, then published in a single swap; a preparation failure discards and closes the new resources and leaves the old configuration fully active. The mode accepts only a non-empty list of handler parameter dicts and a dict ``extra``, forbids ``levels``/``patcher``/``activation``, file-like/``logging.Handler``/coroutine sinks, non-append or delayed files and ``audit_holds``; it returns the new handler ids in configuration order, invalidates the previous ids for ``logger.remove()`` and lets ``logger.complete()`` drain queues retired by the swap.
 
 
 `0.7.2`_ (2023-09-11)

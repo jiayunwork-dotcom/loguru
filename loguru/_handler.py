@@ -6,6 +6,7 @@ import threading
 from contextlib import contextmanager
 from threading import Thread
 
+from ._audit import AuditMarker
 from ._colorizer import Colorizer
 from ._locks_machinery import create_handler_lock
 
@@ -45,7 +46,8 @@ class Handler:
         error_interceptor,
         exception_formatter,
         id_,
-        levels_ansi_codes
+        levels_ansi_codes,
+        audit_controller=None,
     ):
         self._name = name
         self._sink = sink
@@ -61,6 +63,7 @@ class Handler:
         self._exception_formatter = exception_formatter
         self._id = id_
         self._levels_ansi_codes = levels_ansi_codes  # Warning, reference shared among handlers
+        self._audit_controller = audit_controller
 
         self._decolorized_format = None
         self._precolorized_formats = {}
@@ -238,6 +241,45 @@ class Handler:
         with lock:
             return self._sink.tasks_to_complete()
 
+    def audit_hold(self, token):
+        controller = self._audit_controller
+        if controller is None:
+            raise KeyError(self._id)
+
+        if not self._enqueue:
+            # The same lock guards every direct sink write, so the hold is
+            # totally ordered with respect to preceding and following logs.
+            with self._protected_lock():
+                if self._stopped:
+                    raise RuntimeError("Cannot create an audit hold on a stopped handler")
+                return controller.hold(token)
+
+        # Insert the marker in the exact same queue used by log messages. The
+        # writer thread processes it after every earlier message and its
+        # rotations, and the result is delivered back through the controller.
+        marker = controller.create_marker(token)
+        try:
+            with self._protected_lock():
+                if self._stopped:
+                    raise RuntimeError("Cannot create an audit hold on a stopped handler")
+                self._queue.put(marker)
+        except BaseException:
+            controller.discard_marker(marker.request_id)
+            raise
+        return controller.wait_marker(marker.request_id)
+
+    def audit_read(self, token):
+        controller = self._audit_controller
+        if controller is None:
+            raise KeyError(self._id)
+        return controller.read(token)
+
+    def audit_release(self, token):
+        controller = self._audit_controller
+        if controller is None:
+            raise KeyError(self._id)
+        return controller.release(token)
+
     def update_format(self, level_id):
         if not self._colorize or self._is_formatter_dynamic:
             return
@@ -310,6 +352,13 @@ class Handler:
                 self._confirmation_event.set()
                 continue
 
+            if isinstance(message, AuditMarker):
+                controller = self._audit_controller
+                if controller is not None:
+                    with lock:
+                        controller.resolve_marker(message)
+                continue
+
             with lock:
                 try:
                     self._sink.write(message)
@@ -321,6 +370,7 @@ class Handler:
         state["_lock"] = None
         state["_lock_acquired"] = None
         state["_memoize_dynamic_format"] = None
+        state["_audit_controller"] = None
         if self._enqueue:
             state["_sink"] = None
             state["_thread"] = None

@@ -224,6 +224,7 @@ class _HandlerConfig(TypedDict, total=False):
     diagnose: bool
     enqueue: bool
     catch: bool
+    audit_holds: bool
 
 class LevelConfig(TypedDict, total=False):
     name: str
@@ -290,10 +291,14 @@ class Logger:
         mode: str = ...,
         buffering: int = ...,
         encoding: str = ...,
+        audit_holds: bool = ...,
         **kwargs: Any
     ) -> int: ...
     def remove(self, handler_id: Optional[int] = ...) -> None: ...
     def complete(self) -> AwaitableCompleter: ...
+    def audit_hold(self, handler_id: int, token: str) -> bool: ...
+    def audit_read(self, handler_id: int, token: str) -> bytes: ...
+    def audit_release(self, handler_id: int, token: str) -> bool: ...
     @overload
     def catch(  # type: ignore[misc]
         self,

@@ -6,6 +6,9 @@
 .. |add| replace:: :meth:`~Logger.add()`
 .. |remove| replace:: :meth:`~Logger.remove()`
 .. |complete| replace:: :meth:`~Logger.complete()`
+.. |audit_hold| replace:: :meth:`~Logger.audit_hold()`
+.. |audit_read| replace:: :meth:`~Logger.audit_read()`
+.. |audit_release| replace:: :meth:`~Logger.audit_release()`
 .. |catch| replace:: :meth:`~Logger.catch()`
 .. |bind| replace:: :meth:`~Logger.bind()`
 .. |contextualize| replace:: :meth:`~Logger.contextualize()`
@@ -96,7 +99,7 @@ from multiprocessing.context import BaseContext
 from os.path import basename, splitext
 from threading import current_thread
 
-from . import _asyncio_loop, _colorama, _defaults, _filters
+from . import _asyncio_loop, _audit, _colorama, _defaults, _filters
 from ._better_exceptions import ExceptionFormatter
 from ._colorizer import Colorizer
 from ._contextvars import ContextVar
@@ -248,6 +251,7 @@ class Logger:
         enqueue=_defaults.LOGURU_ENQUEUE,
         context=_defaults.LOGURU_CONTEXT,
         catch=_defaults.LOGURU_CATCH,
+        audit_holds=False,
         **kwargs
     ):
         r"""Add a handler sending log messages to a sink adequately configured.
@@ -330,6 +334,14 @@ class Logger:
             buffered file).
         encoding : |str|, optional
             The file encoding as for built-in |open| function. It defaults to ``"utf8"``.
+        audit_holds : |bool|, optional
+            Whether to enable point-in-time audit holds for this file sink (see
+            |audit_hold|). When ``True``, the path is exclusively owned by one
+            process, the default append mode and ``watch=False`` are enforced,
+            ``compression`` must be omitted or ``"gz"`` and ``retention`` must
+            be omitted or a non-negative integer; any mismatch raises
+            ``ValueError``. It defaults to ``False`` and the regular behavior is
+            unchanged.
         **kwargs
             Others parameters are passed to the built-in |open| function.
 
@@ -776,6 +788,14 @@ class Logger:
         >>> stream_object = RandomStream(seed=12345, threshold=0.25)
         >>> logger.add(stream_object, level="INFO")
         """
+        if audit_holds:
+            _audit.validate_audit_config(kwargs)
+            if not isinstance(sink, (str, PathLike)):
+                raise ValueError(
+                    "The 'audit_holds' option is only supported for file path sinks, "
+                    "not for objects of type '%s'" % type(sink).__name__
+                )
+
         with self._core.lock:
             handler_id = self._core.handlers_count
             self._core.handlers_count += 1
@@ -784,6 +804,8 @@ class Logger:
 
         if colorize is None and serialize:
             colorize = False
+
+        audit_controller = None
 
         if isinstance(sink, (str, PathLike)):
             path = sink
@@ -985,28 +1007,41 @@ class Logger:
                 prefix=exception_prefix,
             )
 
-            handler = Handler(
-                name=name,
-                sink=wrapped_sink,
-                levelno=levelno,
-                formatter=formatter,
-                is_formatter_dynamic=is_formatter_dynamic,
-                filter_=filter_func,
-                colorize=colorize,
-                serialize=serialize,
-                enqueue=enqueue,
-                multiprocessing_context=context,
-                id_=handler_id,
-                error_interceptor=error_interceptor,
-                exception_formatter=exception_formatter,
-                levels_ansi_codes=self._core.levels_ansi_codes,
-            )
+            try:
+                if audit_holds:
+                    # Raises ValueError if the fixed path is already exclusively
+                    # held by another audit handler in this process or another one.
+                    audit_controller = _audit.AuditController(wrapped_sink, sink)
 
-            handlers = self._core.handlers.copy()
-            handlers[handler_id] = handler
+                handler = Handler(
+                    name=name,
+                    sink=wrapped_sink,
+                    levelno=levelno,
+                    formatter=formatter,
+                    is_formatter_dynamic=is_formatter_dynamic,
+                    filter_=filter_func,
+                    colorize=colorize,
+                    serialize=serialize,
+                    enqueue=enqueue,
+                    multiprocessing_context=context,
+                    id_=handler_id,
+                    error_interceptor=error_interceptor,
+                    exception_formatter=exception_formatter,
+                    levels_ansi_codes=self._core.levels_ansi_codes,
+                    audit_controller=audit_controller,
+                )
 
-            self._core.min_level = min(self._core.min_level, levelno)
-            self._core.handlers = handlers
+                handlers = self._core.handlers.copy()
+                handlers[handler_id] = handler
+
+                self._core.min_level = min(self._core.min_level, levelno)
+                self._core.handlers = handlers
+            except BaseException:
+                # Release the exclusive lock and store resources if the handler
+                # could not be registered, otherwise the fd would leak.
+                if audit_controller is not None:
+                    audit_controller.close()
+                raise
 
         return handler_id
 
@@ -1057,7 +1092,145 @@ class Logger:
                 self._core.min_level = min(levelnos, default=float("inf"))
                 self._core.handlers = handlers
 
-                handler.stop()
+                try:
+                    handler.stop()
+                finally:
+                    audit_controller = getattr(handler, "_audit_controller", None)
+                    if audit_controller is not None:
+                        audit_controller.close()
+
+    def _get_audit_handler(self, handler_id):
+        with self._core.lock:
+            handler = self._core.handlers.get(handler_id)
+
+        if handler is None or getattr(handler, "_audit_controller", None) is None:
+            raise KeyError(handler_id)
+
+        return handler
+
+    def audit_hold(self, handler_id, token):
+        """Preserve the raw bytes of the active file at the current write point.
+
+        The hold is ordered with respect to log writes: when ``enqueue=True``,
+        the request is inserted into the same queue as log messages and the
+        snapshot is taken by the writer thread after every preceding message
+        (and its rotations) has been processed. With ``enqueue=False``, the
+        handler write lock guarantees the same ordering.
+
+        The first hold for a given path and ``token`` returns ``True``; a
+        repeated hold with the same path and token returns ``False`` and keeps
+        the previously preserved content. If the active file is empty or has
+        not been created yet, empty bytes are preserved.
+
+        Parameters
+        ----------
+        handler_id : int
+            The identifier returned by |add| when the file sink was configured
+            with ``audit_holds=True``.
+        token : str
+            A non-empty string uniquely identifying the hold for that path.
+
+        Returns
+        -------
+        bool
+            ``True`` if the hold was created, ``False`` if an identical hold
+            (same path and token) already existed.
+
+        Raises
+        ------
+        ValueError
+            If ``token`` is not a non-empty string, or if the token was already
+            released.
+        KeyError
+            If ``handler_id`` is unknown or its handler did not enable audit
+            holds.
+        OSError
+            If the snapshot cannot be written to the audit store.
+
+        Examples
+        --------
+        >>> i = logger.add("audit.log", format="{message}", audit_holds=True)
+        >>> logger.info("Before the point of no return")
+        >>> logger.audit_hold(i, "incident-2026-05-01")
+        True
+        >>> logger.info("After the point of no return")
+        >>> logger.audit_read(i, "incident-2026-05-01")
+        b'Before the point of no return\\n'
+        """
+        _audit.validate_audit_token(token)
+        handler = self._get_audit_handler(handler_id)
+        return handler.audit_hold(token)
+
+    def audit_read(self, handler_id, token):
+        """Read back the raw bytes preserved by :meth:`audit_hold`.
+
+        The returned bytes are an independent copy: later writes, same-name
+        rotations, ``gz`` compression and retention cleanup do not alter them.
+        The hold remains readable after the handler is removed or the process
+        restarts, provided the same path is used to re-enable audit holds (the
+        new handler id can then be passed to this method).
+
+        Parameters
+        ----------
+        handler_id : int
+            The identifier of an audit-enabled handler (it may be a new id
+            obtained after removing the previous handler or restarting).
+        token : str
+            The non-empty token used when the hold was created.
+
+        Returns
+        -------
+        bytes
+            The exact raw bytes of the active file at the hold point.
+
+        Raises
+        ------
+        ValueError
+            If ``token`` is not a non-empty string.
+        KeyError
+            If ``handler_id`` is unknown, the handler did not enable audit
+            holds, or the hold no longer exists (for example after release).
+        OSError
+            If the preserved bytes cannot be read.
+        """
+        _audit.validate_audit_token(token)
+        handler = self._get_audit_handler(handler_id)
+        return handler.audit_read(token)
+
+    def audit_release(self, handler_id, token):
+        """Release a hold previously created with :meth:`audit_hold`.
+
+        Releasing a token only ends that token's hold; snapshots held under
+        other tokens remain readable. A released token can never be used for a
+        new hold (doing so raises ``ValueError``).
+
+        Parameters
+        ----------
+        handler_id : int
+            The identifier of an audit-enabled handler.
+        token : str
+            The non-empty token of the hold to release.
+
+        Returns
+        -------
+        bool
+            ``True`` if an active hold was released, ``False`` if there was no
+            active hold for this token.
+
+        Raises
+        ------
+        ValueError
+            If ``token`` is not a non-empty string.
+        KeyError
+            If ``handler_id`` is unknown or the handler did not enable audit
+            holds.
+        OSError
+            If the release transaction fails; in that case the original hold
+            entry is left intact.
+        """
+        _audit.validate_audit_token(token)
+        handler = self._get_audit_handler(handler_id)
+        return handler.audit_release(token)
 
     def complete(self):
         """Wait for the end of enqueued messages and asynchronous tasks scheduled by handlers.

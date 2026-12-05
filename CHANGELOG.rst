@@ -1,3 +1,9 @@
+Unreleased
+==========
+
+- Add ``audit_holds=True`` option to the file sink together with ``logger.audit_hold()``, ``logger.audit_read()`` and ``logger.audit_release()``. Holds preserve the exact raw bytes of the active file at an ordered write point (also through the ``enqueue`` queue), surviving later writes, rotation, ``gz`` compression, retention cleanup, handler removal and process restart. Audit mode enforces a single process per fixed path and restricts the sink configuration to append mode, ``watch=False``, ``compression=None`` or ``"gz"`` and ``retention=None`` or a non-negative integer.
+
+
 `0.7.2`_ (2023-09-11)
 =====================
 

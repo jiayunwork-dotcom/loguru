@@ -187,6 +187,51 @@ It is also `easily configurable`_ if you need rotating logger, if you want to re
     logger.add("file_Y.log", compression="zip")    # Save some loved space
 
 
+Preserving an audit log point with holds
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When investigating a security event, you may want to keep the exact bytes of the
+audit log written up to a given moment while the application and its rotation /
+retention tasks keep running. Add a file sink with ``audit_holds=True`` and use
+the returned handler identifier together with a token to freeze a copy of the
+active file at the current write position::
+
+    handler_id = logger.add(
+        "audit.log",
+        format="{message}",
+        audit_holds=True,  # default append mode, watch disabled,
+                           # compression omitted or "gz",
+                           # retention omitted or a non-negative integer
+    )
+
+    logger.info("Event before the hold point")
+    logger.audit_hold(handler_id, "incident-42")  # First hold returns True
+
+    logger.info("Event after the hold point")
+    logger.audit_read(handler_id, "incident-42")
+    # b'Event before the hold point\n'
+
+The hold is ordered with the log writes: with ``enqueue=True`` the request is
+inserted into the same write queue, so every preceding message is written and
+rotated as usual before the raw bytes of the active file are copied. An empty
+or not-yet-created file yields empty bytes, and later records are never part of
+the snapshot. The preserved bytes are stored independently of the log file, so
+subsequent writes, same-name rotations, ``gz`` compression and retention
+cleanup leave ``audit_read`` output unchanged. The holds also survive handler
+removal and process restart: re-add the same path with ``audit_holds=True`` and
+read the same token through the new handler id.
+
+A repeated hold with the same path and token returns ``False`` and keeps the
+original content. Use ``logger.audit_release(handler_id, token)`` to end one
+token's hold (it returns ``True`` while an active hold existed, ``False``
+otherwise); other tokens remain readable, and a released token can never be
+held again. ``audit_read`` raises ``KeyError`` for an unknown handler id, a
+handler without ``audit_holds=True`` or a missing hold, while an empty or
+non-string token raises ``ValueError``. Audit mode enforces a single process
+exclusively owning the fixed path; it defaults to ``False`` and the regular
+file sink behavior is unchanged.
+
+
 Modern string formatting using braces style
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

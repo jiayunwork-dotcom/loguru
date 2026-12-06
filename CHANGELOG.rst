@@ -2,6 +2,7 @@ Unreleased
 ==========
 
 - Add ``audit_holds=True`` option to the file sink together with ``logger.audit_hold()``, ``logger.audit_read()`` and ``logger.audit_release()``. Holds preserve the exact raw bytes of the active file at an ordered write point (also through the ``enqueue`` queue), surviving later writes, rotation, ``gz`` compression, retention cleanup, handler removal and process restart. Audit mode enforces a single process per fixed path and restricts the sink configuration to append mode, ``watch=False``, ``compression=None`` or ``"gz"`` and ``retention=None`` or a non-negative integer.
+- Add authenticated archive sealing with ``seal_key`` on file sinks, ``logger.seal(handler_id)`` returning a compact HMAC receipt (at most 256 bytes) and ``logger.verify_seal(paths, receipt, key=key)`` returning the record count. Seal mode orders the close marker with queued writes, counts each preceding record once, supports rotation and ``gz`` archives across renamed/reordered files and empty files, verifies content after decompression in another process, and rejects tampering, missing/duplicate/mixed files and wrong keys with ``ValueError``. Configuration mismatches raise ``ValueError``; seal/write/rotation/close failures close the receiver and raise ``OSError`` without a receipt; unknown or unsealed ids raise ``KeyError``.
 
 
 `0.7.2`_ (2023-09-11)

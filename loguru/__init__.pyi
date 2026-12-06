@@ -225,6 +225,7 @@ class _HandlerConfig(TypedDict, total=False):
     enqueue: bool
     catch: bool
     audit_holds: bool
+    seal_key: Optional[bytes]
 
 class LevelConfig(TypedDict, total=False):
     name: str
@@ -292,6 +293,7 @@ class Logger:
         buffering: int = ...,
         encoding: str = ...,
         audit_holds: bool = ...,
+        seal_key: Optional[bytes] = ...,
         **kwargs: Any
     ) -> int: ...
     def remove(self, handler_id: Optional[int] = ...) -> None: ...
@@ -299,6 +301,13 @@ class Logger:
     def audit_hold(self, handler_id: int, token: str) -> bool: ...
     def audit_read(self, handler_id: int, token: str) -> bytes: ...
     def audit_release(self, handler_id: int, token: str) -> bool: ...
+    def seal(self, handler_id: int) -> bytes: ...
+    def verify_seal(
+        self,
+        paths: Sequence[Union[str, PathLikeStr]],
+        receipt: bytes,
+        key: bytes,
+    ) -> int: ...
     @overload
     def catch(  # type: ignore[misc]
         self,

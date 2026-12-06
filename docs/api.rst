@@ -29,6 +29,8 @@ API Reference
     * :meth:`~loguru._logger.Logger.audit_hold`
     * :meth:`~loguru._logger.Logger.audit_read`
     * :meth:`~loguru._logger.Logger.audit_release`
+    * :meth:`~loguru._logger.Logger.seal`
+    * :meth:`~loguru._logger.Logger.verify_seal`
     * :meth:`~loguru._logger.Logger.catch`
     * :meth:`~loguru._logger.Logger.opt`
     * :meth:`~loguru._logger.Logger.bind`

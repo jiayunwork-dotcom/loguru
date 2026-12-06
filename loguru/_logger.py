@@ -9,6 +9,8 @@
 .. |audit_hold| replace:: :meth:`~Logger.audit_hold()`
 .. |audit_read| replace:: :meth:`~Logger.audit_read()`
 .. |audit_release| replace:: :meth:`~Logger.audit_release()`
+.. |seal| replace:: :meth:`~Logger.seal()`
+.. |verify_seal| replace:: :meth:`~Logger.verify_seal()`
 .. |catch| replace:: :meth:`~Logger.catch()`
 .. |bind| replace:: :meth:`~Logger.bind()`
 .. |contextualize| replace:: :meth:`~Logger.contextualize()`
@@ -99,7 +101,7 @@ from multiprocessing.context import BaseContext
 from os.path import basename, splitext
 from threading import current_thread
 
-from . import _asyncio_loop, _audit, _colorama, _defaults, _filters
+from . import _asyncio_loop, _audit, _colorama, _defaults, _filters, _seal
 from ._better_exceptions import ExceptionFormatter
 from ._colorizer import Colorizer
 from ._contextvars import ContextVar
@@ -252,6 +254,7 @@ class Logger:
         context=_defaults.LOGURU_CONTEXT,
         catch=_defaults.LOGURU_CATCH,
         audit_holds=False,
+        seal_key=None,
         **kwargs
     ):
         r"""Add a handler sending log messages to a sink adequately configured.
@@ -342,6 +345,14 @@ class Logger:
             be omitted or a non-negative integer; any mismatch raises
             ``ValueError``. It defaults to ``False`` and the regular behavior is
             unchanged.
+        seal_key : |bytes| or ``None``, optional
+            A 32-byte shared key enabling a one-shot authenticated archive
+            seal (see |seal| and |verify_seal|). When provided, the fixed path
+            must not already exist, the sink must use default append mode with
+            ``watch=False``, ``retention=None`` and ``audit_holds=False``, and
+            compression must be ``None`` or ``"gz"``; any mismatch raises
+            ``ValueError``. When omitted or ``None``, the receiver behaves as a
+            regular Loguru file sink.
         **kwargs
             Others parameters are passed to the built-in |open| function.
 
@@ -796,6 +807,12 @@ class Logger:
                     "not for objects of type '%s'" % type(sink).__name__
                 )
 
+        seal_path = None
+        if seal_key is not None:
+            _seal.validate_seal_key(seal_key)
+            _seal.validate_seal_config(kwargs, audit_holds)
+            seal_path = _seal.validate_seal_path(sink)
+
         with self._core.lock:
             handler_id = self._core.handlers_count
             self._core.handlers_count += 1
@@ -806,6 +823,7 @@ class Logger:
             colorize = False
 
         audit_controller = None
+        seal_controller = None
 
         if isinstance(sink, (str, PathLike)):
             path = sink
@@ -1013,6 +1031,12 @@ class Logger:
                     # held by another audit handler in this process or another one.
                     audit_controller = _audit.AuditController(wrapped_sink, sink)
 
+                if seal_key is not None:
+                    # Raises ValueError if the fixed path is already exclusively
+                    # held by another sealed handler in this process or another one.
+                    seal_controller = _seal.SealController(seal_key, seal_path, wrapped_sink)
+                    wrapped_sink = _seal.SealSink(wrapped_sink, seal_controller)
+
                 handler = Handler(
                     name=name,
                     sink=wrapped_sink,
@@ -1029,6 +1053,7 @@ class Logger:
                     exception_formatter=exception_formatter,
                     levels_ansi_codes=self._core.levels_ansi_codes,
                     audit_controller=audit_controller,
+                    seal_controller=seal_controller,
                 )
 
                 handlers = self._core.handlers.copy()
@@ -1037,10 +1062,12 @@ class Logger:
                 self._core.min_level = min(self._core.min_level, levelno)
                 self._core.handlers = handlers
             except BaseException:
-                # Release the exclusive lock and store resources if the handler
-                # could not be registered, otherwise the fd would leak.
+                # Release exclusive locks and store resources if the handler
+                # could not be registered, otherwise the fds would leak.
                 if audit_controller is not None:
                     audit_controller.close()
+                if seal_controller is not None:
+                    seal_controller.close()
                 raise
 
         return handler_id
@@ -1098,6 +1125,9 @@ class Logger:
                     audit_controller = getattr(handler, "_audit_controller", None)
                     if audit_controller is not None:
                         audit_controller.close()
+                    seal_controller = getattr(handler, "_seal_controller", None)
+                    if seal_controller is not None:
+                        seal_controller.close()
 
     def _get_audit_handler(self, handler_id):
         with self._core.lock:
@@ -1231,6 +1261,127 @@ class Logger:
         _audit.validate_audit_token(token)
         handler = self._get_audit_handler(handler_id)
         return handler.audit_release(token)
+
+    def seal(self, handler_id):
+        """Close a sealed file receiver and return its authentication receipt.
+
+        The seal point is ordered with respect to log writes. With
+        ``enqueue=True``, a seal marker is inserted into the same queue as log
+        messages, so every record enqueued before the seal marker has been
+        written (including its rotations and compression) before the receipt is
+        produced. With ``enqueue=False``, the handler write lock provides the
+        same ordering.
+
+        Exactly the records preceding the seal point are counted once. The
+        handler is removed from the logger before this method returns (or raises),
+        so it receives no later records; all other handlers remain active.
+
+        Parameters
+        ----------
+        handler_id : int
+            The identifier returned by |add| when the sink was configured with
+            ``seal_key``.
+
+        Returns
+        -------
+        bytes
+            A binary HMAC-authenticated receipt, always at most 256 bytes. Pass it
+            together with the final archive paths and the same key to
+            :meth:`verify_seal`.
+
+        Raises
+        ------
+        KeyError
+            If ``handler_id`` does not exist or its handler was not opened with
+            ``seal_key`` (including a handler already sealed/removed).
+        OSError
+            If a preceding write/rotation failed or closing/compressing the final
+            files failed. The receiver is still closed and no receipt is returned.
+
+        Examples
+        --------
+        >>> key = b"0123456789abcdef0123456789abcdef"
+        >>> handler_id = logger.add(
+        ...     "audit.log", seal_key=key, serialize=True, enqueue=True
+        ... )
+        >>> logger.info("Audit event")
+        >>> receipt = logger.seal(handler_id)
+        >>> len(receipt) <= 256
+        True
+        """
+        with self._core.lock:
+            handlers = self._core.handlers
+            handler = handlers.get(handler_id)
+            if handler is None or getattr(handler, "_seal_controller", None) is None:
+                raise KeyError(handler_id)
+
+            # Remove the receiver atomically before performing the ordered close.
+            # Logger dispatch iterates the published mapping; Handler.seal() also
+            # sets its stopped flag so a racing emit cannot append after sealing.
+            remaining_handlers = handlers.copy()
+            remaining_handlers.pop(handler_id)
+            self._core.handlers = remaining_handlers
+            self._core.min_level = min(
+                (existing.levelno for existing in remaining_handlers.values()),
+                default=float("inf"),
+            )
+
+        receipt = None
+        error = None
+        try:
+            receipt = handler.seal()
+        except BaseException as exc:  # Reported after guaranteed handler shutdown.
+            error = exc
+        finally:
+            try:
+                handler.stop()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+            seal_controller = getattr(handler, "_seal_controller", None)
+            if seal_controller is not None:
+                try:
+                    seal_controller.close()
+                except OSError:
+                    pass
+
+        if error is not None:
+            raise error
+
+        return receipt
+
+    def verify_seal(self, paths, receipt, key):
+        """Verify a sealed archive handoff and return the number of records.
+
+        ``paths`` must contain every file left by the sealed stream (including
+        an empty log file). File names may be changed and the list order may be
+        arbitrary. Gzip-compressed files are decompressed from their content,
+        so verification can run in another process with only the delivered
+        files, the receipt and the shared key.
+
+        Parameters
+        ----------
+        paths : list of str or path-like
+            All final files belonging to the sealed stream.
+        receipt : bytes
+            The receipt returned by :meth:`seal`.
+        key : bytes
+            The same 32-byte key passed to ``logger.add(..., seal_key=key)``.
+
+        Returns
+        -------
+        int
+            The number of authenticated records in the sealed stream. A stream
+            with zero records returns ``0``.
+
+        Raises
+        ------
+        ValueError
+            If the receipt is malformed/corrupt, the key does not match, a record
+            was added/removed/modified/reordered, a file is missing/duplicated,
+            or a file from another stream was mixed into ``paths``.
+        """
+        return _seal.verify_seal(paths, receipt, key)
 
     def complete(self):
         """Wait for the end of enqueued messages and asynchronous tasks scheduled by handlers.

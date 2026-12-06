@@ -9,6 +9,7 @@ from threading import Thread
 from ._audit import AuditMarker
 from ._colorizer import Colorizer
 from ._locks_machinery import create_handler_lock
+from ._seal import SealMarker
 
 
 def prepare_colored_format(format_, ansi_level):
@@ -48,6 +49,7 @@ class Handler:
         id_,
         levels_ansi_codes,
         audit_controller=None,
+        seal_controller=None,
     ):
         self._name = name
         self._sink = sink
@@ -64,6 +66,7 @@ class Handler:
         self._id = id_
         self._levels_ansi_codes = levels_ansi_codes  # Warning, reference shared among handlers
         self._audit_controller = audit_controller
+        self._seal_controller = seal_controller
 
         self._decolorized_format = None
         self._precolorized_formats = {}
@@ -280,6 +283,36 @@ class Handler:
             raise KeyError(self._id)
         return controller.release(token)
 
+    def seal(self):
+        controller = self._seal_controller
+        if controller is None:
+            raise KeyError(self._id)
+
+        if not self._enqueue:
+            # The same lock guards every direct sink write, so the seal point
+            # is totally ordered with respect to preceding and following logs.
+            with self._protected_lock():
+                if self._stopped:
+                    raise KeyError(self._id)
+                self._stopped = True
+                return controller.seal()
+
+        # Insert the seal marker in the exact same queue used by log messages.
+        # The writer thread processes it after every earlier message and its
+        # rotations, and the receipt (or error) is returned through a box.
+        marker = controller.create_marker()
+        try:
+            with self._protected_lock():
+                if self._stopped:
+                    controller.discard_marker(marker.request_id)
+                    raise KeyError(self._id)
+                self._stopped = True
+                self._queue.put(marker)
+        except BaseException:
+            controller.discard_marker(marker.request_id)
+            raise
+        return controller.wait_marker(marker.request_id)
+
     def update_format(self, level_id):
         if not self._colorize or self._is_formatter_dynamic:
             return
@@ -359,6 +392,13 @@ class Handler:
                         controller.resolve_marker(message)
                 continue
 
+            if isinstance(message, SealMarker):
+                controller = self._seal_controller
+                if controller is not None:
+                    with lock:
+                        controller.resolve_marker(message)
+                continue
+
             with lock:
                 try:
                     self._sink.write(message)
@@ -371,6 +411,7 @@ class Handler:
         state["_lock_acquired"] = None
         state["_memoize_dynamic_format"] = None
         state["_audit_controller"] = None
+        state["_seal_controller"] = None
         if self._enqueue:
             state["_sink"] = None
             state["_thread"] = None

@@ -117,6 +117,29 @@
     main:11: note: Revealed type is "builtins.bytes"
     main:12: note: Revealed type is "builtins.bool"
 
+- case: seal_api
+  main: |
+    from pathlib import Path
+    from loguru import logger
+    key = b"0123456789abcdef0123456789abcdef"
+    handler_id = logger.add(
+      Path("audit.log"),
+      format="{message}",
+      serialize=True,
+      enqueue=True,
+      compression="gz",
+      seal_key=key,
+    )
+    receipt = logger.seal(handler_id)
+    count = logger.verify_seal(["audit.log"], receipt, key)
+    reveal_type(handler_id)
+    reveal_type(receipt)
+    reveal_type(count)
+  out: |
+    main:14: note: Revealed type is "builtins.int"
+    main:15: note: Revealed type is "builtins.bytes"
+    main:16: note: Revealed type is "builtins.int"
+
 - case: async_sink_options
   main: |
     import loguru

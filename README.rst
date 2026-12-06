@@ -232,6 +232,86 @@ exclusively owning the fixed path; it defaults to ``False`` and the regular
 file sink behavior is unchanged.
 
 
+Sealing an audit archive for handoff
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When an audit archive is handed to another team or system, the receiver needs
+to know that every expected file was delivered and that no record was added,
+removed, reordered or modified. A sealed sink closes one complete, one-shot
+stream and returns a short HMAC-authenticated receipt::
+
+    import secrets
+    from pathlib import Path
+    from loguru import logger
+
+    key = secrets.token_bytes(32)  # A 32-byte key shared through a secret channel.
+    archive_dir = Path("audit-handoff")
+    stream_path = archive_dir / "events.log"
+
+    handler_id = logger.add(
+        stream_path,
+        format="{message}",
+        serialize=True,  # One unambiguous JSON record per line.
+        enqueue=True,    # The seal marker is ordered after queued records.
+        rotation="1 MB",
+        compression="gz",  # Seal mode accepts only None or "gz".
+        seal_key=key,
+    )
+
+    logger.info("Audit event #1")
+    logger.info("Audit event #2")
+
+    receipt = logger.seal(handler_id)  # Closes the receiver; len(receipt) <= 256.
+
+    # All files finally left by the stream, including empty files and gzip
+    # archives. In a dedicated handoff directory this is usually directory
+    # listing; otherwise use the same glob prefixes as the FileSink.
+    paths = [str(path) for path in archive_dir.iterdir() if path.is_file()]
+
+    record_count = logger.verify_seal(paths, receipt, key=key)
+    assert record_count == 2
+
+The seal point is ordered with the log writes. With ``enqueue=True`` the seal
+request enters the same queue as log records, so records enqueued before it are
+written (including rotations and compression) before the receipt is produced.
+Each preceding record is counted exactly once; after ``logger.seal()`` returns,
+that handler id is closed and removed and the receiver accepts no further logs.
+Other handlers on the same logger keep working normally.
+
+The receiver may run in another process and only needs the delivered files, the
+receipt and the same key. File names may be changed and the ``paths`` list may
+be reordered: verification uses the decompressed content, detects gzip members
+by magic bytes rather than extension, reconstructs the generation order from
+the sealed record sequence, and checks a compact commitment to both the ordered
+records and the complete file set. Zero-record streams can also be sealed and
+verified (an empty file or empty gzip member is part of the commitment).
+
+Any corrupt receipt, wrong key, missing file, duplicate path, mixed stream, or
+added/deleted/modified/reordered record raises ``ValueError`` and
+:meth:`~loguru._logger.Logger.verify_seal` returns the authenticated record
+count only for a complete valid bundle. If a write, rotation or close fails,
+``logger.seal()`` still closes and removes the receiver but raises ``OSError``
+and returns no receipt; a rotation callable raising ``OSError`` can be used to
+exercise this path. An unknown handler id, or a handler added without
+``seal_key``, raises ``KeyError``; calling ``seal()`` twice on the same id also
+raises ``KeyError`` after the receiver has been closed.
+
+Seal mode validates its configuration at ``add()`` time and raises
+``ValueError`` for a key that is not exactly 32 bytes, an existing or
+placeholder-containing fixed path, a non-file sink, ``mode != "a"``,
+``watch=True``, any non-``None`` ``retention``, a compression value other than
+``None`` or ``"gz"``, or combining ``seal_key`` with ``audit_holds=True``.
+When ``seal_key`` is omitted or ``None``, the sink behaves exactly like a
+normal Loguru file sink and ``logger.seal()`` is unavailable for that id.
+
+A runnable sender/receiver example and a small verification CLI are included in
+``examples/audit_seal_handoff.py`` and ``examples/verify_audit_seal.py``::
+
+    PYTHONPATH=. python3 examples/audit_seal_handoff.py
+    PYTHONPATH=. python3 examples/verify_audit_seal.py \
+        --key-hex <64-hex-key> --receipt receipt.bin audit-handoff/*
+
+
 Modern string formatting using braces style
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
